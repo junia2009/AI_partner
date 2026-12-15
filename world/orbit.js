@@ -74,6 +74,9 @@ export function createOrbit(THREE, opts = {}) {
         // 夜の側：街の明かり
         // 夜の側：月明かりで陸と海の形がうっすら見え、街の明かりが灯る
         float night = 1.0 - day;
+        // ふちに近いほど、斜めに見る大気が厚くなり、夜の地表の模様や明かりはかすんで見えなくなる
+        float thin = smoothstep(0.02, 0.3, max(dot(n, v), 0.0));
+        night *= thin;
         col += dayTex * vec3(0.06, 0.08, 0.15) * 0.35 * night;
         vec3 lights = texture2D(uNight, vUv).rgb;
         lights = pow(lights, vec3(0.85)) * 2.3;             // 縮めて薄まった細かい明かりを持ち上げる
@@ -86,7 +89,8 @@ export function createOrbit(THREE, opts = {}) {
         col += uAccent * smoothstep(0.0012, 0.0, homeD) * (0.6 + 0.4 * sin(uTime * 2.0));
         // ふちの大気
         float fres = pow(1.0 - max(dot(n, v), 0.0), 2.5);
-        col = mix(col, vec3(0.32, 0.56, 1.0) * (0.05 + 1.0 * smoothstep(-0.25, 0.4, ndl)), fres * 0.75);
+        col = mix(col, vec3(0.32, 0.56, 1.0) * (0.03 + 1.0 * smoothstep(-0.25, 0.4, ndl)), fres * 0.75);
+        col = mix(col, vec3(0.006, 0.012, 0.03), (1.0 - thin) * (1.0 - day));   // 夜側のふちは暗い大気の色
         gl_FragColor = vec4(col, 1.0);
       }`,
   });
@@ -116,11 +120,24 @@ export function createOrbit(THREE, opts = {}) {
   const sky = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), new THREE.ShaderMaterial({
     uniforms, side: THREE.BackSide, depthWrite: false, depthTest: false,
     vertexShader: `varying vec3 vDir; void main() { vDir = normalize(position); vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = p.xyww; }`,
-    fragmentShader: `uniform vec3 uSunDir; uniform float uTime; varying vec3 vDir;
+    fragmentShader: `uniform vec3 uSunDir; uniform float uTime; uniform vec3 uCam; varying vec3 vDir;
       float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
       void main() {
         vec3 d = normalize(vDir);
         vec3 col = vec3(0.002, 0.003, 0.008);
+        // 地球のふちの外に、大気の薄い光の層（昼の側は青く、昼夜の境目は少し赤い）。内側は地球が上から隠す
+        vec3 oc = vec3(0.0, -${R}.0, 0.0) - uCam;
+        float b = dot(oc, d);
+        float cd = sqrt(max(dot(oc, oc) - b * b, 0.0));
+        float x = (cd - ${R}.0) / 60000.0;
+        if (b > 0.0 && x > -0.5) {
+          vec3 n = normalize(uCam + d * b - vec3(0.0, -${R}.0, 0.0));
+          float ndl = dot(n, uSunDir);
+          float lit = smoothstep(-0.3, 0.25, ndl);
+          vec3 airCol = mix(vec3(1.0, 0.45, 0.2), vec3(0.32, 0.58, 1.0), smoothstep(-0.05, 0.3, ndl));
+          float halo = exp(-max(x, 0.0) * 2.2) * smoothstep(-0.5, 0.0, x);
+          col += airCol * halo * lit * 0.85 + vec3(0.02, 0.04, 0.09) * halo * (1.0 - lit) * 0.5;
+        }
         vec3 sp = d * 420.0, sc = floor(sp);
         float s = hash(sc.xy + sc.z * 17.31);
         float dotS = smoothstep(0.45, 0.0, length(fract(sp) - 0.5));
