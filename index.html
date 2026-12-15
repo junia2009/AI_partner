@@ -6622,6 +6622,8 @@ try {
         wr = null;
         worldRendererGet();
         sizeWorld();
+        for (const w of Object.values(worlds)) w.restore?.();
+        photoEnvVer = -1; photoEnvRT = null; photoPrevEnv = null;
       }, 2000);
     });
   }
@@ -6744,7 +6746,7 @@ try {
     worldLoads[kind] ||= import(`./world/${kind}.js`).then((mod) => {
       const r = worldRendererGet();
       const aniso = Math.min(4, r.capabilities.getMaxAnisotropy());
-      const w = kind === "cyber" ? mod.createCyber(THREE) : kind === "orbit" ? mod.createOrbit(THREE, { anisotropy: aniso }) : mod.createCity(THREE, { anisotropy: aniso });
+      const w = kind === "cyber" ? mod.createCyber(THREE) : kind === "orbit" ? mod.createOrbit(THREE, { anisotropy: aniso }) : mod.createCity(THREE, { anisotropy: aniso, astc: r.extensions.has("WEBGL_compressed_texture_astc") });
       w.kind = kind;
       w.setQuality?.(saver() ? 0 : qLevel);
       worlds[kind] = w;
@@ -6769,9 +6771,42 @@ try {
   }
   function applyLight() {
     const key = curArea === "cyber" ? "cyber" : curArea === "space" ? "space" : curScene === "rain" ? "rain" : curTod;
-    setSceneLight(LIGHTS[key] || LIGHTS.night);
+    setSceneLight(world?.light && world.kind === "city" ? world.light : LIGHTS[key] || LIGHTS.night);
+  }
+  // 写真の景色に合わせて、パラスの照らし方と映り込みを変える
+  //  ・照明の色と強さ：写真の空・地面・太陽の色から
+  //  ・いちばん強い光の向き：写真の中の太陽の方向から（逆光なら後ろから当たる。正面からの光も少し残す）
+  //  ・映り込み：写真そのもの（小さな HDR）。景色が本物の写真なので、パラスの金属にも本物の景色が映る
+  let photoLitVer = -1, photoEnvVer = -1, photoEnvRT = null, photoPrevEnv = null;
+  const keyDefault = new THREE.Vector3(2, 3, 4).normalize(), keyDir = new THREE.Vector3();
+  function photoSync() {
+    const photo = worldOn && world?.kind === "city" && world.lightVer != null;
+    if (photo && world.lightVer !== photoLitVer && world.light) { photoLitVer = world.lightVer; applyLight(); }
+    if (photo && world.env && world.envVer !== photoEnvVer && wr) {
+      photoEnvVer = world.envVer;
+      const g = new THREE.PMREMGenerator(wr);
+      const rt = g.fromEquirectangular(world.env);
+      g.dispose();
+      const old = photoEnvRT;
+      if (!old) photoPrevEnv = scene.environment; // もとの部屋の映り込みは捨てずに取っておく
+      photoEnvRT = rt; scene.environment = rt.texture;
+      scene.environmentIntensity = 1.7; // 写真の明るさはふつうの露出（中間の灰色が 0.18）なので、映り込みを強めに
+      old?.dispose();
+    } else if (!photo && photoEnvRT && wr) {
+      // 写真の景色を離れたら、もとの部屋の映り込みに戻す
+      scene.environment = photoPrevEnv || makeEnv(wr);
+      scene.environmentIntensity = 1;
+      photoEnvRT.dispose(); photoEnvRT = null; photoPrevEnv = null; photoEnvVer = -1; photoLitVer = -1;
+    }
+    const L = photo ? world.light : null;
+    if (L && L.sunPsi != null) {
+      const rel = L.sunPsi + rig.yaw, ce = Math.cos(L.sunEl);
+      keyDir.set(Math.sin(rel) * ce, Math.sin(L.sunEl), -Math.cos(rel) * ce).lerp(keyDefault, 0.35).normalize();
+      keyLight.position.copy(keyDir).multiplyScalar(5);
+    } else keyLight.position.set(2, 3, 4);
   }
   function placeAt(poi, t) {
+    world?.setTarget?.(poi);
     rig.poi = poi; rig.path = null; rig.arriveYaw = null;
     rig.pos.copy(poi.pos);
     rig.baseYaw = rig.yaw = poi.yaw;
@@ -6814,6 +6849,7 @@ try {
         world = w;
         curScene = id; curArea = want.area;
         curTod = sunFor(tod);
+        w.setTod?.(curTod);
         w.setWeather?.(want.weather);
         placeAt(pickPoi(), clock.elapsedTime);
         spotLabel();
@@ -6855,7 +6891,11 @@ try {
     const variant = String(window.__pallasSceneId || "").split(":")[1];
     const tod = (["night", "dawn", "day", "sunset"].includes(variant) ? variant : null) || forcedTod;
     const next = sunFor(tod);
-    if (next !== curTod) { curTod = next; spotLabel(); applyLight(); }
+    if (next !== curTod) {
+      curTod = next;
+      if (world?.setTod) { world.setTod(curTod); if (!rig.path && !rig.flight && !travelId) placeAt(pickPoi(), clock.elapsedTime); }
+      spotLabel(); applyLight();
+    }
   }, 60000);
   window.addEventListener("pallas:scene", () => setTimeout(syncWorld, 0));
   setTimeout(syncWorld, 0);
@@ -6865,6 +6905,7 @@ try {
     const pois = areaPois().filter((p) => p !== rig.poi);
     if (!pois.length) return;
     const to = pois[Math.floor(Math.random() * pois.length)];
+    world.setTarget?.(to); world.preloadFor?.(to);
     const a = rig.pos.clone(), b = to.pos.clone();
     let hMax = 0;
     if (world.heightAt) for (let k = 0; k <= 48; k++) { _v.lerpVectors(a, b, k / 48); hMax = Math.max(hMax, world.heightAt(_v.x, _v.z)); }
@@ -6985,7 +7026,8 @@ try {
     if (w.ready) await Promise.race([w.ready, new Promise((r) => setTimeout(r, 8000))]);
     const tod = (["night", "dawn", "day", "sunset"].includes(variant) ? variant : null) || forcedTod;
     travelId = toId;
-    travelDest = (AREA_LABEL[id === "rain" ? "rain" : want.area] || AREA_LABEL.city)[sunFor(tod)] || "";
+    const destTod = sunFor(tod);
+    travelDest = (AREA_LABEL[id === "rain" ? "rain" : want.area] || AREA_LABEL.city)[destTod] || "";
     sunFor(world.kind === "cyber" ? tod : forcedTod || null); // 太陽の向きは今の場所のまま
     const commit = () => {
       world = w;
@@ -6995,8 +7037,16 @@ try {
       window.__pallasCommitScene?.(toId); // 2D 側の場面（BGM・会話に添える景色）も合わせる
       applyLight(); spotLabel();
     };
+    // 写真の景色：行き先の時間帯・天気の写真から選び、飛び立つ前に写真を取ってくる
+    w.setTod?.(destTod); w.setWeather?.(want.weather);
     const list = w.pois[want.area].filter((p) => p !== rig.poi);
-    const to = list[Math.floor(Math.random() * list.length)];
+    const to = list[Math.floor(Math.random() * list.length)] || w.pois[want.area][0];
+    if (w.setTarget) {
+      w.setTarget(to);
+      const pre = [w.preloadFor(to)];
+      if (world.kind === "orbit") pre.push(w.preloadFor(w.pois.clouds?.[0])); // 宇宙から降りるときは、雲海の写真も
+      await Promise.race([Promise.all(pre), sleep(6000)]);
+    }
     try {
       if (w === world) {
         // 同じ世界の中：街 ⇔ 雲海（天気だけの変化もここ）
@@ -7050,7 +7100,7 @@ try {
       const tan = f.curve.getTangentAt(Math.min(0.999, ue));
       // 真上・真下へ飛ぶ所では向きを変えない（向きが急に振れないように）
       const flatT = Math.hypot(tan.x, tan.z);
-      if (flatT > 0.45) rig.baseYaw = angLerp(rig.baseYaw, Math.atan2(-tan.x, -tan.z), Math.min(1, (flatT - 0.45) * 2));
+      if (flatT > 0.45 && !world.fixedYaw) rig.baseYaw = angLerp(rig.baseYaw, Math.atan2(-tan.x, -tan.z), Math.min(1, (flatT - 0.45) * 2));
       rig.yaw = angLerp(rig.yaw, rig.baseYaw, 1 - Math.exp(-dt * 0.9));
       rig.cruise += (1 - rig.cruise) * (1 - Math.exp(-dt * 2));
       f.onProgress?.(u);
@@ -7068,7 +7118,7 @@ try {
       const u = rig.s / rig.len;
       rig.path.getPointAt(u, rig.pos);
       const tan = rig.path.getTangentAt(u);
-      if (Math.hypot(tan.x, tan.z) > 0.25) rig.baseYaw = Math.atan2(-tan.x, -tan.z);
+      if (Math.hypot(tan.x, tan.z) > 0.25 && !world.fixedYaw) rig.baseYaw = Math.atan2(-tan.x, -tan.z);
       rig.yaw = angLerp(rig.yaw, rig.baseYaw, 1 - Math.exp(-dt * 1.2));
       rig.cruise += ((rig.speed > 3 ? 1 : 0) - rig.cruise) * (1 - Math.exp(-dt * 1.5));
       if (rig.s >= rig.len - 0.05) {
@@ -7208,8 +7258,10 @@ try {
     const [b1, b2, b3] = post.b;
     // 昼は空そのものが明るいので、にじみはごく控えめに。夜の明かり・宇宙の太陽・電脳空間の光はしっかりにじませる
     const dayK = world?.kind === "city" ? Math.min(1, Math.max(0, (sunDir.y + 0.08) / 0.25)) : 0;
-    post.mats.bright.uniforms.uThr.value = 0.32 + 0.48 * dayK;
-    post.mats.fin.uniforms.uBloom.value = 0.85 - 0.6 * dayK;
+    // 写真の景色は、写真そのものに光のにじみが写っているので、にじみは控えめに（強いと夜景が白く飛ぶ）
+    const photo = world?.kind === "city" && world.lightVer != null;
+    post.mats.bright.uniforms.uThr.value = photo ? 0.62 + 0.25 * dayK : 0.32 + 0.48 * dayK;
+    post.mats.fin.uniforms.uBloom.value = photo ? 0.32 - 0.12 * dayK : 0.85 - 0.6 * dayK;
     postPass(post.rt, b1, post.mats.bright);
     postPass(b1, b2, post.mats.down);
     postPass(b2, b3, post.mats.down);
@@ -7445,6 +7497,7 @@ try {
     keyLight.color.copy(sceneLight.key); keyLight.intensity = sceneLight.keyI;
     hemiLight.color.copy(sceneLight.sky); hemiLight.groundColor.copy(sceneLight.ground);
     rimLight.color.copy(sceneLight.rim).lerp(purple, cur.purple);
+    try { photoSync(); } catch (err) { worldError(err); }
 
     // スラスター
     const thrust = 1 + Math.sin(t * 9) * 0.12 + talk * 0.25;

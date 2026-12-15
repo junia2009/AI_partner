@@ -1,0 +1,19 @@
+# 出力名	Poly Haven の写真	中心 u	明るさ EV	オプション
+d-wharf	canary_wharf	0.12	-0.2	
+d-plaza	potsdamer_platz	0.60	-0.2	
+d-roof	homecoming_center_rooftop	0.80	0.0	
+a-hill	signal_hill_dawn	0.55	-0.2	
+a-peak	table_mountain_1	0.75	-0.3	
+s-roof	sunset_jhbcentral	0.50	-0.2	
+s-shore	the_sky_is_on_fire	0.65	-0.2	
+n-bund	shanghai_bund	0.62	-1.3	
+n-harbor	golden_bay	0.45	-1.1	
+r-castle	castel_st_angelo_roof	0.50	-0.1	
+# 雲の上（c-*）は 360° 写真ではなく、Wikimedia Commons の CC0 の雲海の写真を tools/photo-plate.py で下ごしらえしたもの：
+#   c-day   : photo-plate.py sea_day.jpg c-day 75 0.49
+#   c-night : photo-plate.py sea_day.jpg c-night 75 0.49 --night
+#   c-dawn  : photo-plate.py sea_dawn.jpg c-dawn 70 0.125 --wires
+#   c-sunset: photo-plate.py sea_dawn.jpg c-sunset 70 0.125 --wires --sunset
+# どれも最後に、細かい版を ASTC 6×6 に圧縮する（astcenc: ARM の astc-encoder）：
+#   astcenc -cl world/photo/<名前>/sector.jpg world/photo/<名前>/sector.astc 6x6 -medium
+# そして world/photo/shots.json（全 meta.json のまとめ）を作り直し、sw.js の PHOTOS の名前を上げる。
