@@ -7116,6 +7116,111 @@ try {
     camera.position.set(0, camState.y, camState.dist);
     camera.lookAt(0, camState.look, 0);
   }
+  // ---------- 仕上げ（ふちのギザギザ取り・明かりのにじみ・色の整え） ----------
+  // 景色をいったん作業用の画面（解像度は景色と同じ・約 3MB＋奥行き 3MB）に描き、仕上げてから本当の画面へ出す。
+  // にじみ用の画面は 1/4・1/8・1/16 の小ささで、合わせても 0.3MB ほど。パラスはそのあと上に直接描く（今までと同じ見え方）。
+  // 省電力のときは使わない。描画面が作り直されたら（iPhone で描画を取り上げられたとき）一緒に作り直す
+  const post = { r: null, rt: null, b: [], key: "", quad: null, mats: null };
+  function postOn() { return !saver(); }
+  function postMake() {
+    if (post.r === wr && post.mats) return;
+    postFree();
+    post.r = wr;
+    const vs = `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+    const down = (bright) => new THREE.ShaderMaterial({
+      uniforms: { tSrc: { value: null }, uPx: { value: new THREE.Vector2() }, uThr: { value: 0.35 } },
+      vertexShader: vs, depthTest: false, depthWrite: false,
+      fragmentShader: `uniform sampler2D tSrc; uniform vec2 uPx; uniform float uThr; varying vec2 vUv;
+        void main() {
+          // 4 か所を混ぜて縮める（なめらかにぼける）
+          vec3 c = (texture2D(tSrc, vUv + uPx * vec2(-1.0, -1.0)).rgb + texture2D(tSrc, vUv + uPx * vec2(1.0, -1.0)).rgb
+                  + texture2D(tSrc, vUv + uPx * vec2(-1.0, 1.0)).rgb + texture2D(tSrc, vUv + uPx * vec2(1.0, 1.0)).rgb) * 0.25;
+          ${bright ? `float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c *= smoothstep(uThr, uThr + 0.5, l) * 1.6;   // 明るい所だけを取り出す` : ""}
+          gl_FragColor = vec4(c, 1.0);
+        }`,
+    });
+    const fin = new THREE.ShaderMaterial({
+      uniforms: { tSrc: { value: null }, tB1: { value: null }, tB2: { value: null }, tB3: { value: null }, uPx: { value: new THREE.Vector2() }, uBloom: { value: 0.8 } },
+      vertexShader: vs, depthTest: false, depthWrite: false,
+      fragmentShader: `uniform sampler2D tSrc; uniform sampler2D tB1; uniform sampler2D tB2; uniform sampler2D tB3; uniform vec2 uPx; uniform float uBloom; varying vec2 vUv;
+        float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+        // ふちのギザギザ取り（FXAA：明るさの差が大きい所だけ、ふちの向きに沿ってならす）
+        vec3 fxaa(vec2 uv) {
+          vec3 nw = texture2D(tSrc, uv + vec2(-1.0, -1.0) * uPx).rgb, ne = texture2D(tSrc, uv + vec2(1.0, -1.0) * uPx).rgb;
+          vec3 sw = texture2D(tSrc, uv + vec2(-1.0, 1.0) * uPx).rgb, se = texture2D(tSrc, uv + vec2(1.0, 1.0) * uPx).rgb;
+          vec3 m = texture2D(tSrc, uv).rgb;
+          float lNW = lum(nw), lNE = lum(ne), lSW = lum(sw), lSE = lum(se), lM = lum(m);
+          float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE))), lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+          if (lMax - lMin < max(0.04, lMax * 0.12)) return m;
+          vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+          float red = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
+          dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + red), -8.0, 8.0) * uPx;
+          vec3 a = 0.5 * (texture2D(tSrc, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture2D(tSrc, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+          vec3 b = a * 0.5 + 0.25 * (texture2D(tSrc, uv - dir * 0.5).rgb + texture2D(tSrc, uv + dir * 0.5).rgb);
+          float lB = lum(b);
+          return (lB < lMin || lB > lMax) ? a : b;
+        }
+        void main() {
+          vec3 c = fxaa(vUv);
+          // 明かりのにじみ：近くは細く強く、遠くは広く淡く
+          vec3 bl = texture2D(tB1, vUv).rgb * 0.5 + texture2D(tB2, vUv).rgb * 0.32 + texture2D(tB3, vUv).rgb * 0.24;
+          c += bl * uBloom;
+          // 色の整え：暗部を少し締め、中間をわずかに持ち上げる（フィルムの階調）。彩度はほんの少しだけ
+          c = c * (1.0 + 0.12 * (1.0 - c)) - 0.012 * (1.0 - c);
+          float l = lum(c);
+          c = mix(vec3(l), c, 1.06);
+          // 画面のすみをわずかに落として、視線を中央へ
+          vec2 q = vUv - 0.5;
+          c *= 1.0 - 0.22 * dot(q, q);
+          gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+        }`,
+    });
+    post.mats = { bright: down(true), down: down(false), fin };
+    post.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), fin);
+    post.quad.frustumCulled = false;
+    post.scene = new THREE.Scene(); post.scene.add(post.quad);
+    post.cam = new THREE.Camera();
+  }
+  function postFree() {
+    post.rt?.dispose(); post.b.forEach((b) => b.dispose()); post.rt = null; post.b = []; post.key = "";
+    if (post.mats) { Object.values(post.mats).forEach((m) => m.dispose()); post.quad.geometry.dispose(); }
+    post.mats = null; post.r = null;
+  }
+  function postSize() {
+    const sz = new THREE.Vector2(); wr.getDrawingBufferSize(sz);
+    const key = sz.x + "x" + sz.y;
+    if (post.key === key && post.rt) return;
+    post.rt?.dispose(); post.b.forEach((b) => b.dispose());
+    const opt = { depthBuffer: true, stencilBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false };
+    post.rt = new THREE.WebGLRenderTarget(sz.x, sz.y, opt);
+    post.b = [4, 8, 16].map((d) => new THREE.WebGLRenderTarget(Math.max(1, Math.round(sz.x / d)), Math.max(1, Math.round(sz.y / d)), { ...opt, depthBuffer: false }));
+    post.key = key;
+  }
+  function postPass(src, dst, mat) {
+    mat.uniforms.tSrc.value = src.texture;
+    mat.uniforms.uPx.value.set(0.5 / src.width, 0.5 / src.height);
+    post.quad.material = mat;
+    wr.setRenderTarget(dst);
+    wr.render(post.scene, post.cam);
+  }
+  function postFinish() {
+    const [b1, b2, b3] = post.b;
+    // 昼は空そのものが明るいので、にじみはごく控えめに。夜の明かり・宇宙の太陽・電脳空間の光はしっかりにじませる
+    const dayK = world?.kind === "city" ? Math.min(1, Math.max(0, (sunDir.y + 0.08) / 0.25)) : 0;
+    post.mats.bright.uniforms.uThr.value = 0.32 + 0.48 * dayK;
+    post.mats.fin.uniforms.uBloom.value = 0.85 - 0.6 * dayK;
+    postPass(post.rt, b1, post.mats.bright);
+    postPass(b1, b2, post.mats.down);
+    postPass(b2, b3, post.mats.down);
+    const f = post.mats.fin;
+    f.uniforms.tB1.value = b1.texture; f.uniforms.tB2.value = b2.texture; f.uniforms.tB3.value = b3.texture;
+    f.uniforms.uPx.value.set(1 / post.rt.width, 1 / post.rt.height);
+    f.uniforms.tSrc.value = post.rt.texture;
+    post.quad.material = f;
+    wr.setRenderTarget(null);
+    wr.render(post.scene, post.cam);
+  }
   const dipQ = new THREE.Quaternion();
   const H_PX = () => innerHeight * worldPR() / (2 * Math.tan(THREE.MathUtils.degToRad(worldCam.fov / 2)));
   // 1 つの場所を描く（pos・yaw は、その場所の中でのパラスのまわりの空間の位置と向き）
@@ -7133,7 +7238,7 @@ try {
     if (Math.abs(worldCam.far - far) > far * 0.1 || Math.abs(worldCam.near - near) > near * 0.2) { worldCam.far = far; worldCam.near = near; worldCam.updateProjectionMatrix(); }
     w.update(t, dt, worldCam, { accent, reduceMotion, sunDir, px: H_PX() });
     wr.render(w.scene, worldCam);
-    if (snapWanted) { const done = snapWanted; snapWanted = null; try { grabSnapshot(); } catch {} done(); }
+    if (snapWanted && !wr.getRenderTarget()) { const done = snapWanted; snapWanted = null; try { grabSnapshot(); } catch {} done(); }
   }
   // 景色を描いたら true（省電力で描かないコマは前の絵を残すので true とみなす）
   function renderWorldGate(dt, t) {
@@ -7151,6 +7256,8 @@ try {
     camera.updateMatrixWorld();
     accent.copy(accentBase).lerp(accentThink, cur.purple);
     // 街の世界で高く昇っているとき：奥に丸い地球（宇宙の世界）を描き、その上に透けていく街の世界を重ねる
+    const usePost = postOn();
+    if (usePost) { postMake(); postSize(); wr.setRenderTarget(post.rt); } else if (post.mats) postFree();
     const orbit = worlds.orbit;
     if (world.kind === "city" && orbit && rig.pos.y > 12000) {
       const x = Math.min(1, Math.max(0, (rig.pos.y - 15000) / 25000));
@@ -7164,6 +7271,10 @@ try {
     } else {
       if (world.kind === "city") world.setFade?.(0);
       drawWorld(world, rig.pos, rig.yaw, dt, t);
+    }
+    if (usePost) {
+      postFinish();
+      if (snapWanted) { const done = snapWanted; snapWanted = null; try { grabSnapshot(); } catch {} done(); }
     }
     drawPallasOver();
   }

@@ -122,6 +122,12 @@ export function createOrbit(THREE, opts = {}) {
     vertexShader: `varying vec3 vDir; void main() { vDir = normalize(position); vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = p.xyww; }`,
     fragmentShader: `uniform vec3 uSunDir; uniform float uTime; uniform vec3 uCam; varying vec3 vDir;
       float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float h3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+      float vnoise(vec3 p) {
+        vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(mix(h3(i), h3(i + vec3(1, 0, 0)), f.x), mix(h3(i + vec3(0, 1, 0)), h3(i + vec3(1, 1, 0)), f.x), f.y),
+                   mix(mix(h3(i + vec3(0, 0, 1)), h3(i + vec3(1, 0, 1)), f.x), mix(h3(i + vec3(0, 1, 1)), h3(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+      }
       void main() {
         vec3 d = normalize(vDir);
         vec3 col = vec3(0.002, 0.003, 0.008);
@@ -143,7 +149,12 @@ export function createOrbit(THREE, opts = {}) {
         float dotS = smoothstep(0.45, 0.0, length(fract(sp) - 0.5));
         col += vec3(0.85, 0.9, 1.0) * step(0.975, s) * dotS * (0.4 + 0.6 * hash(sc.zy));
         float band = exp(-pow(dot(d, normalize(vec3(0.35, 0.55, -0.76))), 2.0) * 26.0);
-        col += vec3(0.12, 0.11, 0.16) * band * (0.5 + 0.5 * hash(floor(sp.xz * 0.5)));
+        if (band > 0.02) {   // 天の川：なめらかなむら（格子の模様が出ないように補間した乱数を 2 段重ねる）
+          vec3 q = d * 9.0;
+          float m = vnoise(q) * 0.65 + vnoise(q * 2.7 + 3.1) * 0.35;
+          float lane = smoothstep(0.35, 0.6, vnoise(q * 1.6 + 7.7));   // 暗い筋（星間の塵）
+          col += mix(vec3(0.07, 0.065, 0.09), vec3(0.11, 0.1, 0.12), m) * band * smoothstep(0.25, 0.8, m) * (1.0 - 0.6 * lane);
+        }
         float sd = dot(d, uSunDir);
         col += vec3(1.0, 0.97, 0.92) * (smoothstep(0.99955, 0.9998, sd) * 8.0 + pow(max(sd, 0.0), 900.0) * 1.2 + pow(max(sd, 0.0), 60.0) * 0.08);
         vec3 moonDir = normalize(vec3(-0.45, 0.42, -0.78));
