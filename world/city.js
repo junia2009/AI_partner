@@ -158,6 +158,27 @@ export function createCity(THREE, opts = {}) {
     return 14 + downtown + midtown;
   }
   const blds = []; // [x, z, w, d, y0, h, seed, lit, tintR, tintG, tintB]
+  // 屋上の設備：空調の室外機・塔屋・給水タンク（形のシルエットに細かさを出す）。並びを変えないよう別の乱数で
+  const R2 = rng(77031);
+  const gear = []; // [x, y, z, sx, sy, sz, kind(0 = 箱, 1 = 筒)]
+  const isCham = (b) => b[5] > 40 && (b[6] * 7.77) % 1 < 0.35;   // 角を切り落としたビル
+  function addGear(x, z, w, d, top, b) {
+    const inner = isCham(b) ? 0.55 : 0.8;
+    if (top > 60 && R2() < 0.75) {   // 塔屋（エレベーターの機械室）
+      const pw = w * (0.22 + R2() * 0.18), pd = d * (0.22 + R2() * 0.18);
+      gear.push([x + (R2() - 0.5) * w * 0.2, top, z + (R2() - 0.5) * d * 0.2, pw, 3.5 + R2() * 3.5, pd, 0]);
+    }
+    // 小さな屋根は設備を省く（遠目には見えず、数が多いと重くなる）
+    const nUnits = w * d < 400 ? (R2() < 0.3 ? 1 : 0) : Math.floor(1 + R2() * (w * d > 900 ? 3 : 1.6));
+    for (let i = 0; i < nUnits; i++) {
+      const sx = 2 + R2() * 4, sz = 2 + R2() * 4;
+      gear.push([x + (R2() - 0.5) * (w * inner - sx), top, z + (R2() - 0.5) * (d * inner - sz), sx, 1.2 + R2() * 2.2, sz, 0]);
+    }
+    if (top < 70 && R2() < 0.3) {   // 給水タンク
+      const r = 1.6 + R2() * 1.4;
+      gear.push([x + (R2() - 0.5) * w * 0.4, top, z + (R2() - 0.5) * d * 0.4, r * 2, 3 + R2() * 3, r * 2, 1]);
+    }
+  }
   const roofs = []; // 屋上の赤い航空灯 [x, y, z]
   const antennas = [];
   const half = Math.floor(CITY / PITCH);
@@ -183,21 +204,21 @@ export function createCity(THREE, opts = {}) {
       const lit = R() < 0.15 ? 0.04 + R() * 0.06 : 0.1 + R() * 0.32; // 明かりの点いている窓の割合（ほとんど消えているビルもある）
       blds.push([x, z, w, d, 0, h, R() * 100, lit, ...tint]);
       markHeight(x - w / 2, z - d / 2, x + w / 2, z + d / 2, h);
-      let top = h;
+      let top = h, tw = w, td = d;
       // 高い建物は段々に細くなる
       if (h > 90 && R() < 0.6) {
         const k = 0.55 + R() * 0.25, h2 = h * (0.12 + R() * 0.25);
         blds.push([x, z, w * k, d * k, h, h2, R() * 100, lit, ...tint]);
-        top = h + h2;
+        top = h + h2; tw = w * k; td = d * k;
         markHeight(x - w / 2, z - d / 2, x + w / 2, z + d / 2, top);
         if (R() < 0.5) {
           const k2 = k * (0.5 + R() * 0.2), h3 = h * (0.06 + R() * 0.1);
           blds.push([x, z, w * k2, d * k2, top, h3, R() * 100, lit * 0.7, ...tint]);
-          top += h3;
+          top += h3; tw = w * k2; td = d * k2;
         }
       }
       if (top > 95) {
-        roofs.push([x + w * 0.35, top + 1, z + d * 0.35], [x - w * 0.35, top + 1, z - d * 0.35]);
+        roofs.push([x + tw * 0.3, top + 1, z + td * 0.3], [x - tw * 0.3, top + 1, z - td * 0.3]);   // 最上段の角に航空灯
         if (R() < 0.45) {
           const ah = 10 + R() * 25;
           antennas.push([x, top, z, ah]);
@@ -205,18 +226,51 @@ export function createCity(THREE, opts = {}) {
           markHeight(x - 5, z - 5, x + 5, z + 5, top + ah);
         }
       }
+      addGear(x, z, tw, td, top, blds[blds.length - 1]);
     }
   }
 
   let mountains = null, aMeshRef = null;
   const boxGeo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
-  const bGeo = boxGeo.clone();
-  const n = blds.length;
-  const aSeed = new Float32Array(n), aLit = new Float32Array(n), aTint = new Float32Array(n * 3);
-  blds.forEach((b, i) => { aSeed[i] = b[6]; aLit[i] = b[7]; aTint.set([b[8], b[9], b[10]], i * 3); });
-  bGeo.setAttribute("aSeed", new THREE.InstancedBufferAttribute(aSeed, 1));
-  bGeo.setAttribute("aLit", new THREE.InstancedBufferAttribute(aLit, 1));
-  bGeo.setAttribute("aTint", new THREE.InstancedBufferAttribute(aTint, 3));
+  const CHAMFER = 0.15;
+  // 角を切り落とした八角柱（1×1×1 の箱の中に収まる形）
+  function chamferGeo(c) {
+    const P = [[0.5, -0.5 + c], [0.5, 0.5 - c], [0.5 - c, 0.5], [-0.5 + c, 0.5], [-0.5, 0.5 - c], [-0.5, -0.5 + c], [-0.5 + c, -0.5], [0.5 - c, -0.5]];
+    const pos = [], nor = [];
+    const tri = (a, b, c2, nx, ny, nz) => { pos.push(...a, ...b, ...c2); nor.push(nx, ny, nz, nx, ny, nz, nx, ny, nz); };
+    for (let i = 0; i < 8; i++) {
+      const [x0, z0] = P[i], [x1, z1] = P[(i + 1) % 8];
+      let nx = z1 - z0, nz = -(x1 - x0); const l = Math.hypot(nx, nz); nx /= l; nz /= l;
+      if (nx * (x0 + x1) + nz * (z0 + z1) < 0) { nx = -nx; nz = -nz; }
+      const a = [x0, 0, z0], b = [x1, 0, z1], c1 = [x1, 1, z1], d = [x0, 1, z0];
+      tri(a, c1, b, nx, 0, nz); tri(a, d, c1, nx, 0, nz);
+      tri([0, 1, 0], [x1, 1, z1], [x0, 1, z0], 0, 1, 0);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+    // 表裏を合わせる（反時計回りを表に）
+    const pa = g.attributes.position.array;
+    const v = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), nn = new THREE.Vector3();
+    for (let i = 0; i < pa.length; i += 9) {
+      e1.set(pa[i + 3] - pa[i], pa[i + 4] - pa[i + 1], pa[i + 5] - pa[i + 2]);
+      e2.set(pa[i + 6] - pa[i], pa[i + 7] - pa[i + 1], pa[i + 8] - pa[i + 2]);
+      nn.crossVectors(e1, e2);
+      v.fromArray(g.attributes.normal.array, i);
+      if (nn.dot(v) < 0) for (let k = 0; k < 3; k++) { const t = pa[i + 3 + k]; pa[i + 3 + k] = pa[i + 6 + k]; pa[i + 6 + k] = t; }
+    }
+    return g;
+  }
+  function bldGeo(list, base) {
+    const g = base.clone();
+    const n = list.length;
+    const aSeed = new Float32Array(n), aLit = new Float32Array(n), aTint = new Float32Array(n * 3);
+    list.forEach((b, i) => { aSeed[i] = b[6]; aLit[i] = b[7]; aTint.set([b[8], b[9], b[10]], i * 3); });
+    g.setAttribute("aSeed", new THREE.InstancedBufferAttribute(aSeed, 1));
+    g.setAttribute("aLit", new THREE.InstancedBufferAttribute(aLit, 1));
+    g.setAttribute("aTint", new THREE.InstancedBufferAttribute(aTint, 3));
+    return g;
+  }
   // 影の地図に、建物の形（真上から見た四角）と高さを書きこむ
   function shMark(x0, z0, x1, z1, h) {
     const v = Math.min(255, Math.ceil((h / SH_MAX) * 255));
@@ -226,7 +280,8 @@ export function createCity(THREE, opts = {}) {
   }
   for (const b of blds) shMark(b[0] - b[2] / 2, b[1] - b[3] / 2, b[0] + b[2] / 2, b[1] + b[3] / 2, b[4] + b[5]);
 
-  const bMat = new THREE.ShaderMaterial({
+  // CH：角を切り落とす幅（0 ならふつうの箱）。同じ描き方で、形だけ違う 2 種類を作る
+  const makeBMat = (CH) => new THREE.ShaderMaterial({
     uniforms,
     vertexShader: `
       attribute float aSeed; attribute float aLit; attribute vec3 aTint;
@@ -234,9 +289,10 @@ export function createCity(THREE, opts = {}) {
       varying vec3 vL; varying vec3 vS; varying float vY0;
       void main() {
         vec4 w = modelMatrix * instanceMatrix * vec4(position, 1.0);
-        vW = w.xyz; vN = normal; vSeed = aSeed; vLit = aLit; vTint = aTint;
+        vW = w.xyz; vSeed = aSeed; vLit = aLit; vTint = aTint;
         vL = position;                                    // 建物の中での位置（-0.5〜0.5、高さ 0〜1）
         vS = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz)); // 幅・高さ・奥行き（m）
+        vN = normalize(normal / vS);                      // 縦横の比が違っても、斜めの面の向きが正しくなるように
         vY0 = instanceMatrix[3].y;                        // この段の下端の高さ
         gl_Position = projectionMatrix * viewMatrix * w;
       }`,
@@ -248,6 +304,7 @@ export function createCity(THREE, opts = {}) {
         vec3 n = normalize(vN);
         vec3 v = normalize(vW - uCam);
         // 建物ごとの外壁の作り：0 = 窓の並ぶコンクリート、1 = 全面ガラス、2 = 横長の連続窓、3 = 縦の柱が並ぶ
+        const float CH = ${CH.toFixed(3)};
         float st = floor(hash1(vSeed * 7.13) * 4.0);
         vec3 alb = vTint * 3.4;
         // まわりの建物にさえぎられる光（谷間の底ほど暗い）と、地面に近いほどの暗さ
@@ -256,22 +313,27 @@ export function createCity(THREE, opts = {}) {
         float ndl = max(dot(n, uSunDir), 0.0);
         vec3 col;
         if (abs(n.y) < 0.5) {
-          bool xf = abs(n.x) > 0.5;
-          vec3 tan1 = xf ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-          float wdt = xf ? vS.z : vS.x;
-          float um = ((xf ? vL.z : vL.x) + 0.5) * wdt;   // 壁の角からの距離（m）
+          bool diag = abs(n.x) > 0.2 && abs(n.z) > 0.2;   // 角を切り落とした斜めの面
+          bool xf = abs(n.x) > abs(n.z);
+          vec3 tan1 = normalize(cross(vec3(0.0, 1.0, 0.0), n));
+          float full = xf ? vS.z : vS.x;
+          float wdt = full * (1.0 - 2.0 * CH);
+          float um = ((xf ? vL.z : vL.x) + 0.5 - CH) * full;   // 壁の角からの距離（m）
+          if (diag) { wdt = CH * length(vS.xz); um = clamp((abs(vL.x) - (0.5 - CH)) / CH, 0.0, 1.0) * wdt; }
           float edge = min(um, wdt - um);
           float ly = vW.y - vY0, top = vS.y - ly;
           float face = n.x * 3.0 + n.z * 7.0;
           float bay = 2.6 + hash1(vSeed * 3.3) * 1.3, flo = 3.5 + hash1(vSeed * 5.9) * 0.7;
-          float nb = max(1.0, floor((wdt - 2.0) / bay)); bay = (wdt - 2.0) / nb;   // 角に 1m の柱を残して窓をきっちり並べる
+          float mg = diag ? 0.25 : 1.0;                    // 角に柱を残して窓をきっちり並べる（斜めの面は一面のガラス）
+          float nb = diag ? 1.0 : max(1.0, floor((wdt - 2.0 * mg) / bay)); bay = (wdt - 2.0 * mg) / nb;
           bool lobby = vY0 < 0.5 && ly < 5.0;
           float y0 = vY0 < 0.5 ? 5.0 : 0.4;
-          vec2 cell = vec2((um - 1.0) / bay, (ly - y0) / flo);
+          vec2 cell = vec2((um - mg) / bay, (ly - y0) / flo);
           vec2 id = floor(cell), f = fract(cell);
           vec2 fw = fwidth(cell);
           vec4 ap = st < 0.5 ? vec4(0.17, 0.24, 0.83, 0.82) : st < 1.5 ? vec4(0.035, 0.1, 0.965, 0.97)
                   : st < 2.5 ? vec4(0.012, 0.4, 0.988, 0.9) : vec4(0.3, 0.12, 0.97, 0.92);
+          if (diag) { ap = vec4(0.0, 0.08, 1.0, 0.97); st = 1.0; }
           vec2 wa = smoothstep(ap.xy - fw, ap.xy + fw, f) * (1.0 - smoothstep(ap.zw - fw, ap.zw + fw, f));
           float inGrid = step(0.0, cell.x) * step(cell.x, nb) * step(0.0, cell.y) * step(1.3, top);
           // 高いビルの最上階は機械室（窓がなく、横に細いすき間が並ぶ）
@@ -286,7 +348,7 @@ export function createCity(THREE, opts = {}) {
           }
           // ガラスの一枚一枚はほんの少し傾いている（映り込みが窓ごとに少しずつ違って見える）
           vec2 pj = vec2(hash(id + vSeed), hash(id.yx + vSeed * 1.7)) - 0.5;
-          float aaW = clamp(max(fw.x, fw.y) * 6.0 - 0.4, 0.0, 1.0);
+          float aaW = clamp(max(fw.x, fw.y) * (6.0 + 5.0 * uNight) - 0.4, 0.0, 1.0);   // 夜は明かりの粒がザラつくので早めに平均へ
           vec3 gn = normalize(n + (tan1 * pj.x + vec3(0.0, 1.0, 0.0) * pj.y) * 0.04 * (1.0 - aaW));
           vec3 rv = reflect(v, gn);
           float F = 0.04 + 0.96 * pow(1.0 - max(dot(-v, gn), 0.0), 5.0);
@@ -338,6 +400,7 @@ export function createCity(THREE, opts = {}) {
           // 屋上：砂利のまだら、ふちの立ち上がり（パラペット）、空調などの機械
           vec2 lq = vL.xz * vS.xz;
           float ed = min(vS.x * 0.5 - abs(lq.x), vS.z * 0.5 - abs(lq.y));
+          if (CH > 0.0) ed = min(ed, (1.0 - CH - abs(vL.x) - abs(vL.z)) * min(vS.x, vS.z) * 0.7071);
           float g = texture2D(uNoise, vW.xz / 31.0).r * 0.6 + texture2D(uNoise, vW.xz / 6.0).r * 0.4;
           vec3 ra = vTint * 2.7 * (0.75 + 0.45 * g);
           vec2 ec = floor((vW.xz + vSeed * 3.0) / 7.0);
@@ -358,14 +421,59 @@ export function createCity(THREE, opts = {}) {
         gl_FragColor = vec4(finish(applyFog(col, vW)), 1.0);
       }`,
   });
-  const bMesh = new THREE.InstancedMesh(bGeo, bMat, n);
   const m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion();
-  blds.forEach((b, i) => {
-    m4.compose(new THREE.Vector3(b[0], b[4], b[1]), q0, new THREE.Vector3(b[2], b[5], b[3]));
-    bMesh.setMatrixAt(i, m4);
+  const bldMesh = (list, geo, ch) => {
+    const mesh = new THREE.InstancedMesh(bldGeo(list, geo), makeBMat(ch), list.length);
+    list.forEach((b, i) => {
+      m4.compose(new THREE.Vector3(b[0], b[4], b[1]), q0, new THREE.Vector3(b[2], b[5], b[3]));
+      mesh.setMatrixAt(i, m4);
+    });
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    return mesh;
+  };
+  const bMesh = bldMesh(blds.filter((b) => !isCham(b)), boxGeo, 0);
+  const bMesh2 = bldMesh(blds.filter(isCham), chamferGeo(CHAMFER), CHAMFER);
+
+  // 屋上の設備（箱と筒）。金属の灰色で、日差しと影を受ける
+  const gearMat = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: `uniform vec3 uCam; varying vec3 vW; varying vec3 vN; varying float vY;
+      void main() { vec4 w = modelMatrix * instanceMatrix * vec4(position, 1.0); vW = w.xyz; vY = position.y;
+        vN = normalize(mat3(modelMatrix) * normal); gl_Position = projectionMatrix * viewMatrix * w;
+        // 遠くの小物は 1 画素にも満たないので描かない（大きさに応じて 600〜2400m で打ち切り）
+        vec3 c = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        float sz = length((instanceMatrix * vec4(1.0, 1.0, 1.0, 0.0)).xyz);
+        if (distance(c, uCam) > clamp(sz * 220.0, 600.0, 2400.0)) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); }`,
+    fragmentShader: `varying vec3 vW; varying vec3 vN; varying float vY;
+      ${COMMON}
+      void main() {
+        vec3 n = normalize(vN);
+        float ndl = max(dot(n, uSunDir), 0.0);
+        // 屋上の小物なので、影は太陽の方向を 2 点だけ見る軽い近似で（数が多いので本格的な影探索はしない）
+        vec2 dh = normalize(uSunDir.xz + 1e-4);
+        float sl = uSunDir.y / max(length(uSunDir.xz), 1e-3);   // 太陽へ 1m 進むと何 m 上がるか
+        float sh = 1.0 - max(smoothstep(0.0, 3.0, hmAt(vW.xz + dh * 10.0, 0.0) - (vW.y + 10.0 * sl)),
+                             smoothstep(0.0, 6.0, hmAt(vW.xz + dh * 40.0, 1.0) - (vW.y + 40.0 * sl)));
+        float var = hash(floor(vW.xz * 0.5));
+        vec3 alb = mix(vec3(0.42, 0.43, 0.45), vec3(0.55, 0.53, 0.5), var) * (0.9 + 0.2 * texture2D(uNoise, vW.xz / 3.0 + vW.y / 5.0).r);
+        float ao = mix(0.55, 1.0, smoothstep(0.0, 0.7, vY));        // 屋上の床に近いほど暗い
+        vec3 dayC = alb * (skyAmb(n) * ao + uSunCol * ndl * sh * 1.5);
+        dayC += uSunCol * pow(max(dot(reflect(normalize(vW - uCam), n), uSunDir), 0.0), 40.0) * 0.4 * sh;
+        vec3 nightC = vec3(0.05, 0.052, 0.06) * (0.6 + 0.4 * ao);
+        gl_FragColor = vec4(finish(applyFog(mix(nightC, dayC, uDay), vW)), 1.0);
+      }`,
   });
-  bMesh.frustumCulled = false;
-  scene.add(bMesh);
+  const gearMeshes = [];
+  for (const [kind, geo] of [[0, boxGeo], [1, new THREE.CylinderGeometry(0.5, 0.5, 1, 12, 1).translate(0, 0.5, 0)]]) {
+    const list = gear.filter((g) => g[6] === kind);
+    if (!list.length) continue;
+    const gm = new THREE.InstancedMesh(geo, gearMat, list.length);
+    list.forEach((g, i) => { m4.compose(new THREE.Vector3(g[0], g[1], g[2]), q0, new THREE.Vector3(g[3], g[4], g[5])); gm.setMatrixAt(i, m4); });
+    gm.frustumCulled = false;
+    scene.add(gm);
+    gearMeshes.push(gm);
+  }
 
   // ---------- パラスの家のタワー ----------
   // 断面の形を回して作る、なめらかな一本の塔。根もとは広がり、中ほどに展望デッキ、上は細く尖る
@@ -994,7 +1102,7 @@ export function createCity(THREE, opts = {}) {
     uniforms.uFade.value = f;
     sky.visible = f <= 0.001;          // 空は宇宙側の星空に任せる
     const tiny = f > 0.02;             // この高さでは建物などは点にもならないので描かない
-    for (const o of [bMesh, tower, bridge, glowPoints, carPoints, mountains, aMeshRef]) if (o) o.visible = !tiny;
+    for (const o of [bMesh, bMesh2, ...gearMeshes, tower, bridge, glowPoints, carPoints, mountains, aMeshRef]) if (o) o.visible = !tiny;
   }
 
   // ---------- 天気と時間 ----------
